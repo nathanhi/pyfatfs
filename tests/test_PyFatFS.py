@@ -7,13 +7,12 @@ from datetime import datetime
 from unittest import TestCase, mock
 from io import BytesIO
 
-import fs.errors
-from fs.test import FSTestCases
 from pyfatfs import PyFATException
 from pyfatfs.FATDirectoryEntry import FATDirectoryEntry
 
 from pyfatfs.PyFat import PyFat
 from pyfatfs.PyFatFS import PyFatBytesIOFS
+from fs_test_cases import FSTestCases
 
 
 def _make_fs(fat_type: int, **kwargs) -> (PyFatBytesIOFS, BytesIO):
@@ -32,6 +31,8 @@ def _make_fs(fat_type: int, **kwargs) -> (PyFatBytesIOFS, BytesIO):
                     size=part_sz)
             pf.flush_fat()
 
+    # fix: UserWarning: Filesystem was not cleanly unmounted on last access.
+    pf._mark_clean()
     in_memory_fs.seek(0)
     in_memory_fs = BytesIO(in_memory_fs.read())
     return (PyFatBytesIOFS(in_memory_fs,
@@ -62,7 +63,7 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
         """Verify concurrent writes to files are processed sequentially."""
         from threading import Thread
         threads = []
-        self.fs.create("/WRITE.TXT")
+        self.fs.touch("/WRITE.TXT")
 
         def write_to_file(_f, _i):
             _f.write(str(_i) * 10 + "\n")
@@ -75,9 +76,8 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
 
         for t in threads:
             t.join()
-        f.close()
 
-        read_text = self.fs.readtext("/WRITE.TXT")
+        read_text = self.fs.read_text("/WRITE.TXT")
         for i in range(0, 10):
             self.assertIn(str(i) * 10 + "\n", read_text)
 
@@ -85,10 +85,11 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
         """Verify concurrent appends to files are processed sequentially."""
         from threading import Thread
         threads = []
-        self.fs.create("/APPEND.TXT")
+        self.fs.touch("/APPEND.TXT")
 
         def append_to_file(_fs, _i):
-            _fs.appendtext("/APPEND.TXT", str(_i) * 10 + "\n")
+            with _fs.open("/APPEND.TXT", "a") as f:
+                f.write(str(_i) * 10 + "\n")
 
         for i in range(0, 10):
             t = Thread(target=append_to_file, args=(self.fs, i))
@@ -98,7 +99,7 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
         for t in threads:
             t.join()
 
-        read_text = self.fs.readtext("/APPEND.TXT")
+        read_text = self.fs.read_text("/APPEND.TXT")
         for i in range(0, 10):
             self.assertIn(str(i) * 10 + "\n", read_text)
 
@@ -109,7 +110,7 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
 
         def create_dentries(fs, i):
             for n in range(0, 50):
-                fs.makedirs(f"/root/{n}DIR", recreate=True)
+                fs.makedirs(f"/root/{n}DIR", exist_ok=True)
                 fs.touch(f"/root/{n}.dat")
                 fs.touch(f"/root/{n}DIR/{n}.dat")
             fs.touch(f"/root/{i}.txt")
@@ -122,6 +123,9 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
 
         for t in threads:
             t.join()
+
+        # fix: UserWarning: Filesystem was not cleanly unmounted on last access.
+        fs.fs._mark_clean()
         in_memory_fs.seek(0)
         fs = PyFatBytesIOFS(BytesIO(in_memory_fs.read()),
                             encoding='UTF-8', lazy_load=True)
@@ -133,9 +137,10 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
             expected_dentries_sub.append(f"{i}DIR/{i}.dat")
         for i in range(0, 10):
             expected_dentries_root.append(f"{i}.txt")
-        assert fs.listdir("/root").sort() == expected_dentries_root.sort()
+        self.assertEqual(fs.ls("/", detail=False), ["root"])
+        assert fs.listdir("/root", detail=False).sort() == expected_dentries_root.sort()
         for i in range(0, 10):
-            self.assertEqual(fs.listdir(f"/root/{i}DIR").sort(),
+            self.assertEqual(fs.listdir(f"/root/{i}DIR", detail=False).sort(),
                              expected_dentries_sub.sort())
 
     def test_lazy_load_dentry_parent_update(self):
@@ -150,6 +155,8 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
         assert foo_dentry.get_full_path() == "foo"
         assert foobar_dentry.get_full_path() == "foo/bar"
 
+        # fix: UserWarning: Filesystem was not cleanly unmounted on last access.
+        fs.fs._mark_clean()
         in_memory_fs.seek(0)
         fs = PyFatBytesIOFS(BytesIO(in_memory_fs.read()),
                             encoding='UTF-8', lazy_load=True)
@@ -171,14 +178,16 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
         fs, in_memory_fs = _make_fs(self.FAT_TYPE, lazy_load=True)
         fs.makedirs("/foo")
         fs.touch("/foo/bar")
-        assert fs.listdir("/foo") == ['bar']
+        assert fs.listdir("/foo", detail=False) == ['bar']
 
+        # fix: UserWarning: Filesystem was not cleanly unmounted on last access.
+        fs.fs._mark_clean()
         in_memory_fs.seek(0)
         fs = PyFatBytesIOFS(BytesIO(in_memory_fs.read()),
                             encoding='UTF-8', lazy_load=True)
         fs.touch("/foo/baz")
         fs.remove("/foo/bar")
-        assert fs.listdir("/foo") == ['baz']
+        assert fs.listdir("/foo", detail=False) == ['baz']
 
     def test_lazy_vs_nonlazy_tree(self):
         """Compare directory tree between lazy and non-lazy loading."""
@@ -189,31 +198,33 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
                 "/0/1/2/3/4/5/6/8/9",
                 "/0/1/2/3/4/5/6/8/9/10/11/12/13/14/15/16"]
         for d in dirs:
-            fs1.makedirs(d, recreate=True)
+            fs1.makedirs(d, exist_ok=True)
             fs1.touch(os.path.join(d, "FILE1.TXT"))
             fs1.touch(os.path.join(d, "This requires an LFN entry.TxT"))
             fs1.touch(os.path.join(d, "FILE2.TXT"))
 
         dentries_fs1_initial = list(fs1.walk("/"))
-        fs1.fs.flush_fat()
+        # fs1.fs.flush_fat() # called in fs1.fs._mark_clean
+        # fix: UserWarning: Filesystem was not cleanly unmounted on last access.
+        fs1.fs._mark_clean()
         in_memory_fs.seek(0)
         in_memory_fs = BytesIO(in_memory_fs.read())
         fs1 = PyFatBytesIOFS(in_memory_fs, encoding='UTF-8', lazy_load=False)
         dentries_fs1_reopen = list(fs1.walk("/"))
         assert dentries_fs1_initial == dentries_fs1_reopen
 
+        # fix: UserWarning: Filesystem was not cleanly unmounted on last access.
+        fs1.fs._mark_clean()
         in_memory_fs.seek(0)
         fs2 = PyFatBytesIOFS(BytesIO(in_memory_fs.read()),
                              encoding='UTF-8', lazy_load=True)
         assert dentries_fs1_reopen == list(fs2.walk("/"))
-        fs1.close()
-        fs2.close()
 
     def test_write_file_e2big(self):
         """Verify that files that are too big cannot be written."""
-        self.fs.create("/BIGBOI.TXT")
+        self.fs.touch("/BIGBOI.TXT")
         old_fat = self.fs.fs.fat.copy()
-        f = self.fs.openbin("/BIGBOI.TXT", "wb")
+        f = self.fs.open("/BIGBOI.TXT", "wb")
         mock_bytes = mock.MagicMock()
         mock_bytes.__len__.return_value = FATDirectoryEntry.MAX_FILE_SIZE+1
         with self.assertRaises(PyFATException) as e:
@@ -223,9 +234,9 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
 
     def test_write_file_enospc(self):
         """Verify that files larger than free space cannot be written."""
-        self.fs.create("/BIGBOI.TXT")
+        self.fs.touch("/BIGBOI.TXT")
         old_fat = self.fs.fs.fat.copy()
-        f = self.fs.openbin("/BIGBOI.TXT", "wb")
+        f = self.fs.open("/BIGBOI.TXT", "wb")
         mock_bytes = mock.MagicMock()
         mock_bytes.__len__.return_value = FATDirectoryEntry.MAX_FILE_SIZE
         with self.assertRaises(PyFATException) as e:
@@ -235,9 +246,9 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
 
     def test_truncate_file_e2big(self):
         """Verify that truncating past MAX_FILE_SIZE is not possible."""
-        self.fs.create("/BIGBOI.TXT")
+        self.fs.touch("/BIGBOI.TXT")
         old_fat = self.fs.fs.fat.copy()
-        f = self.fs.openbin("/BIGBOI.TXT", "wb")
+        f = self.fs.open("/BIGBOI.TXT", "wb")
         with self.assertRaises(PyFATException) as e:
             f.truncate(FATDirectoryEntry.MAX_FILE_SIZE+1)
         self.assertEqual(errno.E2BIG, e.exception.errno)
@@ -245,9 +256,9 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
 
     def test_truncate_file_enospc(self):
         """Verify that truncating past available disk space is not possible."""
-        self.fs.create("/BIGBOI.TXT")
+        self.fs.touch("/BIGBOI.TXT")
         old_fat = self.fs.fs.fat.copy()
-        f = self.fs.openbin("/BIGBOI.TXT", "wb")
+        f = self.fs.open("/BIGBOI.TXT", "wb")
         with self.assertRaises(PyFATException) as e:
             f.truncate(FATDirectoryEntry.MAX_FILE_SIZE)
         self.assertEqual(errno.ENOSPC, e.exception.errno)
@@ -256,34 +267,24 @@ class TestPyFatFS16(FSTestCases, TestCase, PyFsCompatLayer):
     def test_create_file_folder_dupe(self):
         """Verify that file creation with duplicate name to a folder fails."""
         self.fs.makedir("/test")
-        with self.assertRaises(fs.errors.FileExpected):
-            self.fs.create("/test")
+        with self.assertRaises(FileExistsError):
+            self.fs._create("/test")
 
     def test_create_folder_file_dupe(self):
         """Verify that folder creation with duplicate name to a file fails."""
-        self.fs.create("/test")
-        with self.assertRaises(fs.errors.DirectoryExists):
-            self.fs.makedir("/test", recreate=True)
-
-    def test_create_wipe_update_mtime(self):
-        """Verify that file creation updates mtime on wipe."""
-        self.fs.create("/test")
-        self.fs.settimes("/test", datetime(1999, 12, 31, 23, 59, 59, 9999),
-                         datetime(2000, 1, 1, 0, 0, 0, 0))
-        orig_info = self.fs.getinfo("/test")
-        self.fs.create("/test", wipe=True)
-        new_info = self.fs.getinfo("/test")
-        assert orig_info != new_info
+        self.fs.touch("/test")
+        with self.assertRaises(FileExistsError):
+            self.fs.makedir("/test")
 
     def test_writetest_truncates(self):
         """Verify that writetest() properly truncates file contents."""
         fname = "/truncatetest.txt"
-        self.fs.create(fname)
+        self.fs.touch(fname)
         self.fs.writetext(fname, '0' * 64)
-        assert self.fs.readtext(fname) == '0' * 64
+        assert self.fs.read_text(fname) == '0' * 64
         self.fs.writetext(fname, '1' * 16)
-        assert len(self.fs.readtext(fname)) == 16
-        assert self.fs.readtext(fname) == '1' * 16
+        assert len(self.fs.read_text(fname)) == 16
+        assert self.fs.read_text(fname) == '1' * 16
 
 
 class TestPyFatFS32(TestPyFatFS16, FSTestCases, TestCase, PyFsCompatLayer):

@@ -5,30 +5,29 @@ import datetime
 import posixpath
 import errno
 from copy import copy
-from io import BytesIO, IOBase
+from io import BytesIO, IOBase, TextIOWrapper
 from typing import Union
+from shutil import copyfileobj
 
-from fs.base import FS
-from fs.mode import Mode
-from fs.path import split, normpath
-from fs.permissions import Permissions
-from fs.info import Info
-from fs.errors import DirectoryExpected, DirectoryExists, \
-    ResourceNotFound, FileExpected, DirectoryNotEmpty, RemoveRootError, \
+from fsspec import AbstractFileSystem
+from pyfatfs.mode import Mode
+from pyfatfs.path import split, normpath
+from pyfatfs.permissions import Permissions
+from pyfatfs.info import Info
+from pyfatfs.errors import DirectoryExpected, \
+    FileExpected, DirectoryNotEmpty, RemoveRootError, \
     FileExists
-from fs import ResourceType
-from fs.subfs import SubFS
+from pyfatfs._exceptions import PyFATException
 
 from pyfatfs import FAT_OEM_ENCODING
 from pyfatfs.DosDateTime import DosDateTime
 from pyfatfs.PyFat import PyFat
 from pyfatfs.FATDirectoryEntry import FATDirectoryEntry, make_lfn_entry
-from pyfatfs._exceptions import PyFATException
 from pyfatfs.FatIO import FatIO
 from pyfatfs.EightDotThree import EightDotThree
 
 
-class PyFatFS(FS):
+class PyFatFS(AbstractFileSystem):
     """PyFilesystem2 extension."""
 
     def __init__(self, filename: str, encoding: str = FAT_OEM_ENCODING,
@@ -65,15 +64,13 @@ class PyFatFS(FS):
             self.tz = datetime.datetime.now(datetime.timezone.utc)
             self.tz = self.tz.astimezone().tzinfo
 
-    def close(self):
+    def __del__(self):
         """Clean up open handles."""
         try:
             self.fs.close()
-        except PyFATException:
+        except OSError:
             # Ignore if filesystem is already closed
             pass
-
-        super(PyFatFS, self).close()
 
     def exists(self, path: str):
         """Verify if given path exists on filesystem.
@@ -83,25 +80,26 @@ class PyFatFS(FS):
         """
         try:
             self.fs.root_dir.get_entry(path)
-        except PyFATException as e:
+        except OSError as e:
             if e.errno == errno.ENOENT:
                 return False
             raise e
 
         return True
 
-    def getinfo(self, path: str, namespaces=None):
-        """Generate PyFilesystem2's `Info` struct.
-
-        :param path: Path to file or directory on filesystem
-        :param namespaces: Info namespaces to query, `NotImplemented`
-        :returns: `Info`
-        """
+    def info(self, path, **kwargs):
+        _type = self._gettype(path)
+        if _type[0] == "d":
+            # dont call self._getsize
+            return {"name": path, "size": 0, "type": _type}
+        return {"name": path, "size": self._getsize(path), "type": _type}
+        # TODO maybe use some of this code
+        # TODO remove dead code
         try:
             entry = self.fs.root_dir.get_entry(path)
-        except PyFATException as e:
+        except OSError as e:
             if e.errno in [errno.ENOTDIR, errno.ENOENT]:
-                raise ResourceNotFound(path)
+                raise FileNotFoundError(path)
             raise e
 
         info = {"basic": {"name": repr(entry),
@@ -111,7 +109,7 @@ class PyFatFS(FS):
                             "metadata_changed": None,
                             "modified": entry.get_mtime().timestamp(),
                             "size": entry.filesize,
-                            "type": self.gettype(path)}}
+                            "type": self._gettype(path)}}
         return Info(info)
 
     def getmeta(self, namespace=u'standard'):
@@ -132,7 +130,7 @@ class PyFatFS(FS):
                 "unicode_paths": self.fs.encoding.lower().startswith('utf'),
                 "supports_rename": True}
 
-    def getsize(self, path: str):
+    def _getsize(self, path: str):
         """Get size of file in bytes.
 
         :param path: Path to file or directory on filesystem
@@ -140,25 +138,25 @@ class PyFatFS(FS):
         """
         try:
             entry = self.fs.root_dir.get_entry(path)
-        except PyFATException as e:
+        except OSError as e:
             if e.errno == errno.ENOENT:
-                raise ResourceNotFound(path)
+                raise FileNotFoundError(path)
             raise e
         return entry.filesize
 
-    def gettype(self, path: str):
-        """Get type of file as `ResourceType`.
+    def _gettype(self, path: str) -> str:
+        """Get type of file as `str`.
 
         :param path: Path to file or directory on filesystem
-        :returns: `ResourceType.directory` or `ResourceType.file`
+        :returns: `"directory"` or `"file"`
         """
         entry = self.fs.root_dir.get_entry(path)
         if entry.is_directory():
-            return ResourceType.directory
+            return "directory"
 
-        return ResourceType.file
+        return "file"
 
-    def listdir(self, path: str):
+    def ls(self, path, detail=True, **kwargs):
         """List contents of given directory entry.
 
         :param path: Path to directory on filesystem
@@ -166,13 +164,33 @@ class PyFatFS(FS):
         dir_entry = self._get_dir_entry(path)
         try:
             dirs, files, _ = dir_entry.get_entries()
-        except PyFATException as e:
+        except (OSError, PyFATException) as e:
+            # PyFATException: Cannot get entries of this entry, as it is not a directory.
             if e.errno == errno.ENOTDIR:
-                raise DirectoryExpected(path)
+                raise NotADirectoryError(path)
             raise e
-        return [str(e) for e in dirs+files]
+        if not detail:
+            return [str(e) for e in dirs+files]
+        # no. we already have all infos
+        # return list(map(self.info, dirs+files))
+        path = normpath(path)
+        path_prefix = "" if (path == "/") else (path + "/")
+        infos = []
+        for entry in dirs:
+            infos.append({
+                "name": path_prefix + str(entry),
+                "type": "directory",
+                "size": 0,
+            })
+        for entry in files:
+            infos.append({
+                "name": path_prefix + str(entry),
+                "type": "file",
+                "size": entry.filesize,
+            })
+        return infos
 
-    def create(self, path: str, wipe: bool = False) -> bool:
+    def _create(self, path: str, wipe: bool = False) -> bool:
         """Create a new file.
 
         :param path: Path of new file on filesystem
@@ -182,19 +200,20 @@ class PyFatFS(FS):
         dirname = path.split("/")[-1]
 
         # Plausibility checks
-        try:
-            self.opendir(basename)
-        except DirectoryExpected:
-            raise ResourceNotFound(path)
+        # FIXME AttributeError: 'PyFatBytesIOFS' object has no attribute 'opendir'
+        # try:
+        #     self.opendir(basename)
+        # except DirectoryExpected:
+        #     raise FileNotFoundError(path)
         base = self._get_dir_entry(basename)
 
         try:
             dentry = self._get_dir_entry(path)
-        except ResourceNotFound:
+        except FileNotFoundError:
             pass
         else:
             if dentry.is_directory():
-                raise FileExpected(path)
+                raise FileExistsError(path)
             if not wipe:
                 return False
             else:
@@ -231,34 +250,42 @@ class PyFatFS(FS):
         self.fs.flush_fat()
         return True
 
-    def makedir(self, path: str, permissions: Permissions = None,
-                recreate: bool = False):
-        """Create directory on filesystem.
-
-        :param path: Path of new directory on filesystem
-        :param permissions: Currently not implemented
-        :param recreate: Ignore if directory already exists
+    def mkdir(self, path, create_parents=True, **kwargs):
         """
+        Create directory entry at path
+
+        For systems that don't have true directories, may create an for
+        this instance only and not touch the real filesystem
+
+        Parameters
+        ----------
+        path: str
+            location
+        create_parents: bool
+            if True, this is equivalent to ``makedirs``
+        kwargs:
+            may be permissions, etc.
+        """
+        # TODO handle create_parents
+        # TODO handle kwargs["permissions"]
         path = normpath(path)
         base = split(path)[0]
         dirname = split(path)[1]
 
         # Plausibility checks
-        try:
-            self.opendir(base)
-        except DirectoryExpected:
-            raise ResourceNotFound(path)
+        # FIXME AttributeError: 'PyFatBytesIOFS' object has no attribute 'opendir'
+        # try:
+        #     self.opendir(base)
+        # except DirectoryExpected:
+        #     raise FileNotFoundError(base)
         base = self._get_dir_entry(base)
 
         try:
             dentry = self._get_dir_entry(path)
-        except ResourceNotFound:
+        except FileNotFoundError:
             pass
         else:
-            if not recreate or not dentry.is_directory():
-                raise DirectoryExists(path)
-            else:
-                return SubFS(self, path)
+            raise FileExistsError(path)
 
         parent_is_root = base == self.fs.root_dir
 
@@ -310,7 +337,34 @@ class PyFatFS(FS):
         # Flush FAT(s) to disk
         self.fs.flush_fat()
 
-        return SubFS(self, path)
+    def makedirs(self, path, exist_ok=False):
+        """Recursively make directories
+
+        Creates directory at path and any intervening required directories.
+        Raises exception if, for instance, the path already exists but is a
+        file.
+
+        Parameters
+        ----------
+        path: str
+            leaf directory name
+        exist_ok: bool (False)
+            If False, will error if the target already exists
+        """
+        path = normpath(path)
+        parts = path.split("/")
+        last_part_exists = False
+        for num_parts in range(1, len(parts) + 1):
+            _path = "/".join(parts[:num_parts])
+            if _path == "": continue
+            try:
+                self.mkdir(_path)
+                last_part_exists = False
+            except (FileExistsError, PyFATException):
+                # PyFATException: Directory entry is already 8.3 conform
+                last_part_exists = True
+        if not exist_ok and last_part_exists:
+            raise FileExistsError(path)
 
     def removedir(self, path: str):
         """Remove empty directories from the filesystem.
@@ -320,7 +374,7 @@ class PyFatFS(FS):
         dir_entry = self._get_dir_entry(path)
         try:
             base = dir_entry.get_parent_dir()
-        except PyFATException as e:
+        except OSError as e:
             if e.errno == errno.ENOENT:
                 # Don't remove root directory
                 raise RemoveRootError(path)
@@ -330,7 +384,7 @@ class PyFatFS(FS):
         try:
             if not dir_entry.is_empty():
                 raise DirectoryNotEmpty(path)
-        except PyFATException as e:
+        except OSError as e:
             if e.errno == errno.ENOTDIR:
                 raise DirectoryExpected(path)
 
@@ -359,7 +413,7 @@ class PyFatFS(FS):
         except RemoveRootError:
             pass
 
-    def remove(self, path: str):
+    def _rm_file_check(self, path: str):
         """Remove a file from the filesystem.
 
         :param path: `str`: Path of file to remove
@@ -371,6 +425,19 @@ class PyFatFS(FS):
             raise FileExpected(path)
 
         base = dir_entry.get_parent_dir()
+        self._remove(base, dir_entry)
+
+    def rm_file(self, path):
+        """Remove a file from the filesystem.
+
+        :param path: `str`: Path of file to remove
+        """
+        dir_entry = self._get_dir_entry(path)
+        try:
+            base = dir_entry.get_parent_dir()
+        except PyFATException:
+            # Cannot query parent directory of root directory
+            return
         self._remove(base, dir_entry)
 
     def _remove(self, parent_dir: FATDirectoryEntry,
@@ -385,7 +452,7 @@ class PyFatFS(FS):
 
         :param parent_dir: ``FATDirectoryEntry``: Parent directory
         :param dir_entry: ``FATDirectoryEntry``: Directory entry to remove
-        :raises PyFATException: ``ENOENT`` if given dir entry does not exist
+        :raises OSError: ``ENOENT`` if given dir entry does not exist
                                 in ``parent_dir``
         """
         # Remove entry from parent directory
@@ -403,7 +470,8 @@ class PyFatFS(FS):
             self.fs.free_cluster_chain(dir_entry.get_cluster())
         del dir_entry
 
-    def openbin(self, path: str, mode: str = "r",
+    # def openbin(self, path: str, mode: str = "r",
+    def open(self, path: str, mode: str = "r",
                 buffering: int = -1, **options):
         """Open file from filesystem.
 
@@ -412,29 +480,54 @@ class PyFatFS(FS):
         :param buffering: TBD
         :returns: `BinaryIO` stream
         """
-        path = self.validatepath(path)
-        mode = Mode(mode + 'b')
+        # FIXME restore validatepath?
+        if "\0" in path:
+            raise ValueError("embedded null byte")
+        # path = self.validatepath(path)
+        # FIXME handle text mode
+        # mode = Mode(mode + 'b')
+        mode = Mode(mode)
         if mode.create:
             if mode.exclusive:
                 try:
-                    self.getinfo(path)
-                except ResourceNotFound:
+                    self.info(path)
+                except FileNotFoundError:
                     pass
                 else:
                     raise FileExists(path)
-            self.create(path)
-        if "t" in mode:
-            raise ValueError('Text-mode not allowed in openbin')
+            self._create(path)
+        # if "t" in mode:
+        #     raise ValueError('Text-mode not allowed in openbin')
 
         try:
-            info = self.getinfo(path)
-        except ResourceNotFound:
-            raise ResourceNotFound(path)
+            info = self.info(path)
+        except FileNotFoundError:
+            raise FileNotFoundError(path)
         else:
-            if info.is_dir:
+            if info["type"][0] == "d":
                 raise FileExpected(path)
 
-        return FatIO(self.fs, path, mode)
+        # return FatIO(self.fs, path, mode)
+        _io = FatIO(self.fs, path, mode)
+        if not "b" in mode:
+            return TextIOWrapper(_io)
+        return _io
+
+    def cp_file(self, path1, path2, **kwargs):
+        # FIXME handle path2 exists
+        # https://github.com/fsspec/filesystem_spec/issues/909#issuecomment-1204212507
+        # copy from one filesystem to the other
+        # fs.copy expects dir2 to exist
+        dir2 = split(path2)[0]
+        if dir2:
+            self.makedirs(dir2, exist_ok=True)
+        if self.isdir(path1):
+            return self.mkdir(path2)
+        with (
+            self.open(path1, "rb") as f1,
+            self.open(path2, "wb") as f2
+        ):
+            copyfileobj(f1, f2)
 
     def _get_dir_entry(self, path: str) -> FATDirectoryEntry:
         """Get a filesystem object for a path.
@@ -442,29 +535,16 @@ class PyFatFS(FS):
         :param path: `str`: Path on the filesystem
         :returns: `FATDirectoryEntry`
         """
-        _path = normpath(self.validatepath(path))
+        # _path = normpath(self.validatepath(path))
+        _path = normpath(path)
         try:
             dir_entry = self.fs.root_dir.get_entry(_path)
-        except PyFATException as e:
+        except OSError as e:
             if e.errno == errno.ENOENT:
-                raise ResourceNotFound(path)
+                raise FileNotFoundError(path)
             raise e
 
         return dir_entry
-
-    def opendir(self, path: str, factory=None) -> SubFS:
-        """Get a filesystem object for a sub-directory.
-
-        :param path: str: Path to a directory on the filesystem.
-        """
-        factory = factory or self.subfs_class or SubFS
-
-        dir_entry = self._get_dir_entry(path)
-
-        if not dir_entry.is_directory():
-            raise DirectoryExpected(path)
-
-        return factory(self, path)
 
     def setinfo(self, path: str, info):
         """Set file meta information such as timestamps."""
